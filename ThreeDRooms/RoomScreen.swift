@@ -11,6 +11,9 @@ struct RoomScreen: View {
     /// The live room is on screen; until then its last picture stands in.
     @State private var roomShown = false
     @State private var snapshot: UIImage?
+    /// The page's icons already work while the room loads: the picture is
+    /// behind the page, which lets it show through.
+    @State private var live = false
     /// How far the live room is, 0 to 1.
     @State private var progress = 0.0
     @State private var page: PageLoad?
@@ -22,15 +25,23 @@ struct RoomScreen: View {
         ZStack {
             Theme.background.ignoresSafeArea()
             if let page {
+                // Ready behind the page from the start: nothing may flash when it takes over.
+                if let snapshot, live || !roomShown { RoomPicture(image: snapshot) }
                 RoomWebView(page: page, locked: appLock.locked, onReady: { pageReady = true },
                             onProgress: { value in advance(to: value) },
                             onShown: { succeeded in showRoom(succeeded) },
+                            onLive: { if snapshot != nil, !roomShown { withAnimation(.easeOut(duration: 0.15)) { live = true } } },
                             onRestart: { wholePage in standIn(wholePage: wholePage) }) { message in
                     failure = message
                 }
                 .ignoresSafeArea()
                 if let snapshot, !roomShown, failure == nil {
-                    LastRoomPicture(image: snapshot, progress: progress).transition(.opacity)
+                    // Once the icons are live the page shows its own bar, below its messages.
+                    if !live {
+                        // Nothing in the picture can be tapped, nor the page behind it.
+                        RoomPicture(image: snapshot).contentShape(Rectangle()).transition(.opacity)
+                        UpdatingRoom(progress: progress).transition(.opacity)
+                    }
                 }
                 // A thin strip on the left edge owns the switch swipe; the 3D
                 // view keeps every other touch.
@@ -83,6 +94,7 @@ struct RoomScreen: View {
         pageReady = false
         failure = nil
         roomShown = false
+        live = false
         progress = 0
         snapshot = RoomSnapshot.load(view.id)
         page = next
@@ -108,7 +120,16 @@ struct RoomScreen: View {
     /// The page shows the live room (or says why it cannot): drop the picture.
     private func showRoom(_ succeeded: Bool) {
         withAnimation(.easeOut(duration: 0.25)) { roomShown = true }
-        if !succeeded { snapshot = nil }
+        if !succeeded {
+            live = false
+            snapshot = nil
+        }
+        guard live else { return }
+        // Behind the page until its live room has faded in.
+        Task {
+            try? await Task.sleep(for: .seconds(0.6))
+            if roomShown { live = false }
+        }
     }
 
     /// The room loads again (iOS dropped the page or its graphics while the
@@ -117,6 +138,7 @@ struct RoomScreen: View {
         failure = nil
         if wholePage { pageReady = false }
         roomShown = false
+        live = false
         progress = 0
         snapshot = RoomSnapshot.load(view.id)
     }
@@ -151,32 +173,37 @@ private struct SwipeHint: View {
 }
 
 /// The room as it last looked, shown at once while the live one gets ready.
-/// Devices may have changed since, so it says that it is updating.
-private struct LastRoomPicture: View {
+private struct RoomPicture: View {
     let image: UIImage
-    let progress: Double
 
     var body: some View {
         Image(uiImage: image)
             .resizable()
             .ignoresSafeArea()
-            .overlay(alignment: .bottom) {
-                VStack(spacing: 8) {
-                    Text("Updating your room…")
-                        .font(.footnote.weight(.medium))
-                    ProgressView(value: progress)
-                        .frame(width: 200)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-                .padding(.bottom, 76)
-            }
-            // Nothing in the picture can be tapped, nor the page behind it.
-            .contentShape(Rectangle())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Updating your room")
-            .accessibilityValue(Text(progress, format: .percent.precision(.fractionLength(0))))
+            .accessibilityHidden(true)
+    }
+}
+
+/// Devices may have changed since the picture, so it says that it is updating.
+private struct UpdatingRoom: View {
+    let progress: Double
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text("Updating your room…")
+                .font(.footnote.weight(.medium))
+            ProgressView(value: progress)
+                .frame(width: 200)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .padding(.bottom, 76)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Updating your room")
+        .accessibilityValue(Text(progress, format: .percent.precision(.fractionLength(0))))
     }
 }
 
@@ -198,6 +225,10 @@ enum RoomSnapshot {
     private static func file(_ viewID: String, _ size: CGSize) -> URL? {
         guard viewID.wholeMatch(of: /[a-z0-9][a-z0-9_-]{0,79}/) != nil else { return nil }
         return folder.appending(path: "\(viewID)-\(Int(size.width))x\(Int(size.height)).jpg")
+    }
+
+    static func exists(_ viewID: String) -> Bool {
+        file(viewID, UIScreen.main.bounds.size).map { FileManager.default.isReadableFile(atPath: $0.path) } ?? false
     }
 
     static func load(_ viewID: String) -> UIImage? {
@@ -310,6 +341,8 @@ private struct RoomWebView: UIViewRepresentable {
     let onReady: () -> Void
     let onProgress: (Double) -> Void
     let onShown: (Bool) -> Void
+    /// The page's icons work over the picture, before the room is drawn.
+    let onLive: () -> Void
     /// The room loads again; true when the whole page does.
     let onRestart: (Bool) -> Void
     let onFailure: (String) -> Void
@@ -389,8 +422,9 @@ private struct RoomWebView: UIViewRepresentable {
             // delegate; without one WebKit silently drops them.
             web.uiDelegate = self
             web.isOpaque = false
-            web.backgroundColor = UIColor(Theme.background)
-            web.scrollView.backgroundColor = UIColor(Theme.background)
+            // See-through: the screen's own background, or the picture, is behind it.
+            web.backgroundColor = .clear
+            web.scrollView.backgroundColor = .clear
             // The page lays itself out around the notch (viewport-fit=cover).
             web.scrollView.contentInsetAdjustmentBehavior = .never
             web.scrollView.isScrollEnabled = false
@@ -435,6 +469,11 @@ private struct RoomWebView: UIViewRepresentable {
             settled = false
             restartsInFront = false
             forgetPicture()
+            addScripts(for: page)
+            web.load(URLRequest(url: page.url))
+        }
+
+        private func addScripts(for page: PageLoad) {
             let scripts = web.configuration.userContentController
             scripts.removeAllUserScripts()
             scripts.addUserScript(WKUserScript(source: page.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -442,7 +481,9 @@ private struct RoomWebView: UIViewRepresentable {
             #if targetEnvironment(simulator)
             scripts.addUserScript(WKUserScript(source: RoomWeb.simulatorTextureFix, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             #endif
-            web.load(URLRequest(url: page.url))
+            if RoomSnapshot.exists(page.url.lastPathComponent) {
+                scripts.addUserScript(WKUserScript(source: "window.threeDRoomsPicture = true", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            }
         }
 
         /// The page reports its progress, then "shown" once the live room is drawn, or "failed"
@@ -459,6 +500,7 @@ private struct RoomWebView: UIViewRepresentable {
                 forgetPicture()
                 tell { $0.onRestart(false) }
             }
+            if news?["live"] as? Bool == true { tell { $0.onLive() } }
             // Shadows arrive after the room: the picture should have them.
             if news?["complete"] as? Bool == true { keepPicture(after: .milliseconds(400)) }
             // A light, a shade or the time of day changed, and all is still
@@ -468,7 +510,7 @@ private struct RoomWebView: UIViewRepresentable {
             settled = true
             tell { $0.onShown(state == "shown") }
             // At once: a short visit should leave a picture too.
-            if state == "shown" { keepPicture(after: .milliseconds(300)) }
+            if state == "shown" { keepPicture(after: .milliseconds(500)) }
         }
 
         /// Saves how the room looks when it opens, for the next time. Of several
@@ -542,6 +584,8 @@ private struct RoomWebView: UIViewRepresentable {
             settled = false
             forgetPicture()
             tell { $0.onRestart(true) }
+            // There may be a picture by now.
+            if let loaded { addScripts(for: loaded) }
             web.reload()
         }
 
