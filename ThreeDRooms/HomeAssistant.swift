@@ -148,6 +148,18 @@ enum HomeAssistant {
         return body
     }
 
+    /// What this home is called, such as "Home". The Companion app lists its
+    /// servers by this name. Nil when Home Assistant does not say.
+    static func homeName(origin: URL, accessToken: String) async -> String? {
+        var request = URLRequest(url: origin.appendingPathComponent("api/config"))
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let config = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let name = config["location_name"] as? String, !name.isEmpty else { return nil }
+        return name
+    }
+
     // MARK: Saved views
 
     /// Lists the saved views over Home Assistant's websocket. Any signed-in

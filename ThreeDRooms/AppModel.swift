@@ -16,6 +16,11 @@ final class AppModel {
     var server: URL? {
         didSet { defaults.set(server?.absoluteString, forKey: "server") }
     }
+    /// The home's name in Home Assistant, to open its pages on the right
+    /// server in the Companion app.
+    private(set) var homeName: String? {
+        didSet { if homeName != oldValue { defaults.set(homeName, forKey: "homeName") } }
+    }
     let wifi = HomeWiFi()
     var connectionURL: URL? {
         guard let config = wifi.configuration else { return server }
@@ -48,6 +53,7 @@ final class AppModel {
 
     init() {
         server = defaults.string(forKey: "server").flatMap(URL.init(string:))
+        homeName = defaults.string(forKey: "homeName")
         tokens = Keychain.load()
         defaultView = defaults.data(forKey: "defaultView").flatMap { try? JSONDecoder().decode(ViewRef.self, from: $0) }
         keepScreenOn = defaults.bool(forKey: "keepScreenOn")
@@ -60,6 +66,7 @@ final class AppModel {
     func signedIn(origin: URL, tokens: HATokens) {
         if server != origin {
             defaultView = nil
+            homeName = nil
             wifi.save(nil)
         }
         server = origin
@@ -80,6 +87,15 @@ final class AppModel {
             tokens = nil
             throw HAError.signedOut
         }
+    }
+
+    /// Keeps the last known name when Home Assistant does not answer.
+    func refreshHomeName() async {
+        guard let origin = connectionURL, let session = tokens?.refreshToken,
+              let token = try? await freshTokens().accessToken,
+              let name = await HomeAssistant.homeName(origin: origin, accessToken: token),
+              session == tokens?.refreshToken else { return }
+        homeName = name
     }
 
     func loadViews() async {
@@ -117,6 +133,7 @@ final class AppModel {
         wifi.save(nil)
         tokens = nil
         defaultView = nil
+        homeName = nil
         views = []
         listState = .idle
         showPicker = false

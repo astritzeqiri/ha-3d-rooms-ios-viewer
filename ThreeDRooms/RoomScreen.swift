@@ -101,6 +101,7 @@ struct RoomScreen: View {
         do {
             // Meanwhile, find out whether Home Assistant still accepts the login.
             _ = try await model.freshTokens()
+            await model.refreshHomeName()
         } catch let error as HAError {
             // Signed out: the root shows the sign-in screen.
             if case .signedOut = error { return }
@@ -204,6 +205,23 @@ private struct UpdatingRoom: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Updating your room")
         .accessibilityValue(Text(progress, format: .percent.precision(.fractionLength(0))))
+    }
+}
+
+/// What a tap in the page feels like. iOS plays nothing on devices without
+/// it, or with System Haptics turned off.
+@MainActor private enum Haptics {
+    private static let light = UIImpactFeedbackGenerator(style: .light)
+    private static let medium = UIImpactFeedbackGenerator(style: .medium)
+    private static let notice = UINotificationFeedbackGenerator()
+
+    static func play(_ kind: String) {
+        switch kind {
+        case "light": light.impactOccurred(); light.prepare()
+        case "medium": medium.impactOccurred()
+        case "failure": notice.notificationOccurred(.error)
+        default: break
+        }
     }
 }
 
@@ -494,6 +512,7 @@ private struct RoomWebView: UIViewRepresentable {
                 tell { $0.onProgress(Self.pageShare + value * (1 - Self.pageShare)) }
             }
             let news = message.body as? [String: Any]
+            if let kind = news?["haptic"] as? String { Haptics.play(kind) }
             // Loading again after it was shown. The first load is not news.
             if news?["loading"] as? Bool == true, settled {
                 settled = false
@@ -624,7 +643,7 @@ private struct RoomWebView: UIViewRepresentable {
         /// it, or for any other site, in Safari.
         private func openOutside(_ url: URL) {
             guard let parent, !parent.locked else { return }
-            guard isHomeAssistant(url), let companion = Self.companionURL(for: url) else {
+            guard isHomeAssistant(url), let companion = Self.companionURL(for: url, home: AppModel.shared.homeName) else {
                 UIApplication.shared.open(url)
                 return
             }
@@ -634,13 +653,17 @@ private struct RoomWebView: UIViewRepresentable {
         }
 
         /// `homeassistant://navigate/<path>?<query>`: the Companion app opens
-        /// that page on its own server, signed in with its own account.
-        static func companionURL(for url: URL) -> URL? {
+        /// that page, signed in with its own account. With several servers it
+        /// asks which one, unless `server` names it.
+        static func companionURL(for url: URL, home: String?) -> URL? {
             guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
             var path = parts.percentEncodedPath
             if path.hasPrefix("/") { path.removeFirst() }
-            let query = parts.percentEncodedQuery.map { "?\($0)" } ?? ""
-            return URL(string: "homeassistant://navigate/\(path)\(query)")
+            var allowed = CharacterSet.alphanumerics
+            allowed.insert(charactersIn: "-._~")
+            let server = home?.addingPercentEncoding(withAllowedCharacters: allowed).map { "server=\($0)" }
+            let query = [parts.percentEncodedQuery, server].compactMap { $0 }.joined(separator: "&")
+            return URL(string: "homeassistant://navigate/\(path)\(query.isEmpty ? "" : "?\(query)")")
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
