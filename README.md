@@ -51,6 +51,8 @@ For the existing **3D Rooms for Home** listing, use its registered team and bund
 2. Open the iOS app, enter your Home Assistant address, and sign in on Home Assistant’s login page. Two-factor authentication works there. Your phone must be able to reach the address you enter.
 3. Select the view you want to open at launch. To choose another, swipe in from the left edge or long-press the app icon and choose **Switch view**.
 
+While a room opens, the app shows how it last looked with a loading bar. That picture stays on the device (encrypted while locked, outside backups) and is removed at sign-out.
+
 The app keeps the login in the device Keychain and loads the integration’s full-screen page at `/three_d_rooms_view/<view id>`. Updates to the room renderer arrive through the Home Assistant integration.
 
 ## Add a launcher

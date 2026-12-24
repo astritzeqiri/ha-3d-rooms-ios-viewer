@@ -8,6 +8,11 @@ struct RoomScreen: View {
     @Environment(AppModel.self) private var model
     @Environment(AppLock.self) private var appLock
     @State private var pageReady = false
+    /// The live room is on screen; until then its last picture stands in.
+    @State private var roomShown = false
+    @State private var snapshot: UIImage?
+    /// How far the live room is, 0 to 1.
+    @State private var progress = 0.0
     @State private var page: PageLoad?
     @State private var failure: String?
     @State private var showHint = false
@@ -17,10 +22,15 @@ struct RoomScreen: View {
         ZStack {
             Theme.background.ignoresSafeArea()
             if let page {
-                RoomWebView(page: page, locked: appLock.locked, onReady: { pageReady = true }) { message in
+                RoomWebView(page: page, locked: appLock.locked, onReady: { pageReady = true },
+                            onProgress: { value in advance(to: value) },
+                            onShown: { succeeded in showRoom(succeeded) }) { message in
                     failure = message
                 }
                 .ignoresSafeArea()
+                if let snapshot, !roomShown, failure == nil {
+                    LastRoomPicture(image: snapshot, progress: progress).transition(.opacity)
+                }
                 // A thin strip on the left edge owns the switch swipe; the 3D
                 // view keeps every other touch.
                 HStack(spacing: 0) {
@@ -38,7 +48,7 @@ struct RoomScreen: View {
                 }
                 .ignoresSafeArea()
             }
-            if appLock.enabled && (!pageReady || model.connectionURL != page?.origin) && failure == nil {
+            if appLock.enabled && (!pageReady || model.connectionURL != page?.origin) && failure == nil && (snapshot == nil || roomShown) {
                 LockScreen(appLock: appLock, openingRoom: true)
             }
             if let failure {
@@ -63,25 +73,37 @@ struct RoomScreen: View {
     }
 
     private func load() async {
-        guard let server = model.connectionURL, let loginOrigin = model.server else { return }
-        let url = HomeAssistant.viewURL(server, viewID: view.id, quality: model.roomDetail.quality)
-        if let page, page.url == url, page.attempt == attempt, failure == nil { return }
+        guard let server = model.connectionURL, let next = RoomWeb.page(for: view, model: model, attempt: attempt) else { return }
+        if let page, page.url == next.url, page.attempt == attempt, failure == nil { return }
         pageReady = false
         failure = nil
-        page = nil
+        roomShown = false
+        progress = 0
+        snapshot = RoomSnapshot.load(view.id)
+        page = next
         do {
-            // A fresh token goes with every load, so the page never starts expired.
-            let tokens = try await model.freshTokens()
-            guard !Task.isCancelled, server == model.connectionURL else { return }
-            page = PageLoad(url: url,
-                            script: HomeAssistant.tokenScript(tokens, origin: server, loginOrigin: loginOrigin),
-                            origin: server, attempt: attempt)
-        } catch HAError.signedOut {
+            // Meanwhile, find out whether Home Assistant still accepts the login.
+            _ = try await model.freshTokens()
+        } catch let error as HAError {
             // Signed out: the root shows the sign-in screen.
-        } catch {
+            if case .signedOut = error { return }
             guard !Task.isCancelled, server == model.connectionURL else { return }
             failure = error.localizedDescription
+        } catch {
+            // No connection: the page reports that itself.
         }
+    }
+
+    /// Only ever forward within one load.
+    private func advance(to value: Double) {
+        guard value > progress else { return }
+        withAnimation(.easeOut(duration: 0.3)) { progress = min(value, 1) }
+    }
+
+    /// The page shows the live room (or says why it cannot): drop the picture.
+    private func showRoom(_ succeeded: Bool) {
+        withAnimation(.easeOut(duration: 0.25)) { roomShown = true }
+        if !succeeded { snapshot = nil }
     }
 
     /// The first few launches remind the user how to switch views.
@@ -113,6 +135,64 @@ private struct SwipeHint: View {
     }
 }
 
+/// The room as it last looked, shown at once while the live one gets ready.
+/// Devices may have changed since, so it says that it is updating.
+private struct LastRoomPicture: View {
+    let image: UIImage
+    let progress: Double
+
+    var body: some View {
+        Image(uiImage: image)
+            .resizable()
+            .ignoresSafeArea()
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 8) {
+                    Text("Updating your room…")
+                        .font(.footnote.weight(.medium))
+                    ProgressView(value: progress)
+                        .frame(width: 200)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .padding(.bottom, 76)
+            }
+            // Nothing in the picture can be tapped, nor the page behind it.
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Updating your room")
+            .accessibilityValue(Text(progress, format: .percent.precision(.fractionLength(0))))
+    }
+}
+
+/// Pictures of the rooms, one per view and screen size. They stay on this
+/// device, encrypted while it is locked, outside backups, and go at sign-out.
+@MainActor
+enum RoomSnapshot {
+    private static var folder: URL {
+        URL.cachesDirectory.appending(path: "RoomPictures", directoryHint: .isDirectory)
+    }
+
+    private static func file(_ viewID: String, _ size: CGSize) -> URL? {
+        guard viewID.wholeMatch(of: /[a-z0-9][a-z0-9_-]{0,79}/) != nil else { return nil }
+        return folder.appending(path: "\(viewID)-\(Int(size.width))x\(Int(size.height)).jpg")
+    }
+
+    static func load(_ viewID: String) -> UIImage? {
+        file(viewID, UIScreen.main.bounds.size).flatMap { try? Data(contentsOf: $0) }.flatMap(UIImage.init(data:))
+    }
+
+    static func save(_ image: UIImage, for viewID: String) {
+        // Only a full-screen picture fits where it will be shown.
+        guard image.size == UIScreen.main.bounds.size, let file = file(viewID, image.size),
+              let data = image.jpegData(compressionQuality: 0.8) else { return }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? data.write(to: file, options: [.atomic, .completeFileProtection])
+    }
+
+    static func removeAll() { try? FileManager.default.removeItem(at: folder) }
+}
+
 struct PageLoad: Equatable {
     let url: URL
     let script: String
@@ -120,49 +200,79 @@ struct PageLoad: Equatable {
     let attempt: Int
 }
 
+/// Opens the room before its screen exists. WebKit takes a while to launch and
+/// the page to load; both can overlap the app's own launch.
+@MainActor
+enum RoomWeb {
+    private static var early: RoomWebView.Coordinator?
+    private static var earlyPage: PageLoad?
+
+    /// Called once at launch. Does nothing when no room is about to open.
+    static func warmUp() {
+        let model = AppModel.shared
+        guard early == nil, model.isSignedIn, let view = model.defaultView else { return }
+        let coordinator = RoomWebView.Coordinator()
+        coordinator.web.frame = UIScreen.main.bounds
+        if let page = page(for: view, model: model, attempt: 0) {
+            coordinator.open(page)
+            earlyPage = page
+        } else {
+            // Which address to use is not known yet (home Wi-Fi). An empty page
+            // is enough to start WebKit's processes.
+            coordinator.web.loadHTMLString("", baseURL: nil)
+        }
+        early = coordinator
+    }
+
+    fileprivate static func takeCoordinator() -> RoomWebView.Coordinator {
+        defer { early = nil }
+        return early ?? RoomWebView.Coordinator()
+    }
+
+    /// The page to show, signed in with the saved login: it renews an expired
+    /// access token itself, so the room does not wait for this app to do it.
+    static func page(for view: ViewRef, model: AppModel, attempt: Int) -> PageLoad? {
+        guard let server = model.connectionURL, let loginOrigin = model.server, let tokens = model.tokens else { return nil }
+        let url = HomeAssistant.viewURL(server, viewID: view.id, quality: model.roomDetail.quality)
+        if let started = earlyPage {
+            earlyPage = nil
+            if started.url == url, started.attempt == attempt { return started }
+        }
+        return PageLoad(url: url,
+                        script: HomeAssistant.tokenScript(tokens, origin: server, loginOrigin: loginOrigin),
+                        origin: server, attempt: attempt)
+    }
+
+    #if targetEnvironment(simulator)
+    /// The simulator's WebKit crashes its graphics process while uploading ETC2
+    /// textures (it reads past the end of the data), and the room then loads
+    /// twice. Hiding the format makes the page pick another; this never ships
+    /// to a device.
+    static let simulatorTextureFix = """
+    (() => {
+      const get = WebGL2RenderingContext.prototype.getExtension;
+      WebGL2RenderingContext.prototype.getExtension = function (name) {
+        return /compressed_texture_etc1?$/i.test(name) ? null : get.call(this, name);
+      };
+    })();
+    """
+    #endif
+}
+
 private struct RoomWebView: UIViewRepresentable {
     let page: PageLoad
     let locked: Bool
     let onReady: () -> Void
+    let onProgress: (Double) -> Void
+    let onShown: (Bool) -> Void
     let onFailure: (String) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeCoordinator() -> Coordinator { RoomWeb.takeCoordinator() }
 
-    func makeUIView(context: Context) -> UIView {
-        let configuration = WKWebViewConfiguration()
-        // Persistent, so room models stay cached between launches.
-        configuration.websiteDataStore = .default()
-        configuration.allowsInlineMediaPlayback = true
-        configuration.mediaTypesRequiringUserActionForPlayback = []
-        let web = WKWebView(frame: .zero, configuration: configuration)
-        web.navigationDelegate = context.coordinator
-        // New-tab requests (the dialog's settings gear and ⋮ menu) need a UI
-        // delegate; without one WebKit silently drops them.
-        web.uiDelegate = context.coordinator
-        web.isOpaque = false
-        web.backgroundColor = UIColor(Theme.background)
-        web.scrollView.backgroundColor = UIColor(Theme.background)
-        // The page lays itself out around the notch (viewport-fit=cover).
-        web.scrollView.contentInsetAdjustmentBehavior = .never
-        web.scrollView.isScrollEnabled = false
-        web.scrollView.bounces = false
-        // The page itself never zooms (a pinch or double tap enlarged the
-        // whole page, buttons and all). Pinches still reach the 3D room.
-        web.scrollView.delegate = context.coordinator
-        web.scrollView.minimumZoomScale = 1
-        web.scrollView.maximumZoomScale = 1
-        web.scrollView.pinchGestureRecognizer?.isEnabled = false
-        web.allowsBackForwardNavigationGestures = false
-        #if DEBUG
-        web.isInspectable = true
-        #endif
-        web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        context.coordinator.web = web
-        return UIView()
-    }
+    func makeUIView(context: Context) -> UIView { UIView() }
 
     func updateUIView(_ container: UIView, context: Context) {
-        guard let web = context.coordinator.web else { return }
+        let web = context.coordinator.web
         if locked {
             // Prepare the document offscreen. A detached web view also keeps
             // its controls out of the accessibility tree until authentication.
@@ -172,14 +282,8 @@ private struct RoomWebView: UIViewRepresentable {
             web.frame = container.bounds
             container.addSubview(web)
         }
-        context.coordinator.parent = self
-        guard context.coordinator.loaded != page else { return }
-        context.coordinator.loaded = page
-        let scripts = web.configuration.userContentController
-        scripts.removeAllUserScripts()
-        scripts.addUserScript(WKUserScript(source: page.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        scripts.addUserScript(WKUserScript(source: Self.noPageZoom, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        web.load(URLRequest(url: page.url))
+        context.coordinator.attach(self)
+        if context.coordinator.loaded != page { context.coordinator.open(page) }
     }
 
     /// Keeps double-tap and pinch from zooming the page (WebKit honours
@@ -195,13 +299,107 @@ private struct RoomWebView: UIViewRepresentable {
     })();
     """
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIScrollViewDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIScrollViewDelegate, WKScriptMessageHandler {
         /// No page zoom: nothing in the web view's scroll view can be zoomed.
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { nil }
-        var parent: RoomWebView
-        var web: WKWebView?
-        var loaded: PageLoad?
-        init(_ parent: RoomWebView) { self.parent = parent }
+        let web: WKWebView
+        private(set) var loaded: PageLoad?
+        private var parent: RoomWebView?
+        /// What happened before the screen existed, for it to catch up on.
+        private var missed: [(RoomWebView) -> Void] = []
+        private var picture: Task<Void, Never>?
+        private var pageLoading: NSKeyValueObservation?
+        /// The share of the loading bar that is the page itself; the room is the rest.
+        private static let pageShare = 0.2
+
+        override init() {
+            let configuration = WKWebViewConfiguration()
+            // Persistent, so room models stay cached between launches.
+            configuration.websiteDataStore = .default()
+            configuration.allowsInlineMediaPlayback = true
+            configuration.mediaTypesRequiringUserActionForPlayback = []
+            web = WKWebView(frame: .zero, configuration: configuration)
+            super.init()
+            configuration.userContentController.add(WeakMessageHandler(self), name: "room")
+            web.navigationDelegate = self
+            // New-tab requests (the dialog's settings gear and ⋮ menu) need a UI
+            // delegate; without one WebKit silently drops them.
+            web.uiDelegate = self
+            web.isOpaque = false
+            web.backgroundColor = UIColor(Theme.background)
+            web.scrollView.backgroundColor = UIColor(Theme.background)
+            // The page lays itself out around the notch (viewport-fit=cover).
+            web.scrollView.contentInsetAdjustmentBehavior = .never
+            web.scrollView.isScrollEnabled = false
+            web.scrollView.bounces = false
+            // The page itself never zooms (a pinch or double tap enlarged the
+            // whole page, buttons and all). Pinches still reach the 3D room.
+            web.scrollView.delegate = self
+            web.scrollView.minimumZoomScale = 1
+            web.scrollView.maximumZoomScale = 1
+            web.scrollView.pinchGestureRecognizer?.isEnabled = false
+            web.allowsBackForwardNavigationGestures = false
+            #if DEBUG
+            web.isInspectable = true
+            #endif
+            web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            pageLoading = web.observe(\.estimatedProgress) { [weak self] _, _ in
+                // WebKit changes it on the main thread.
+                MainActor.assumeIsolated {
+                    guard let self, self.loaded != nil else { return }
+                    let value = self.web.estimatedProgress * Self.pageShare
+                    self.tell { $0.onProgress(value) }
+                }
+            }
+        }
+
+        func attach(_ view: RoomWebView) {
+            parent = view
+            let events = missed
+            missed = []
+            guard !events.isEmpty else { return }
+            // Not during the view update that calls this: they change its state.
+            Task { @MainActor in for event in events { event(view) } }
+        }
+
+        private func tell(_ event: @escaping (RoomWebView) -> Void) {
+            if let parent { event(parent) } else { missed.append(event) }
+        }
+
+        func open(_ page: PageLoad) {
+            loaded = page
+            missed = []
+            picture?.cancel()
+            let scripts = web.configuration.userContentController
+            scripts.removeAllUserScripts()
+            scripts.addUserScript(WKUserScript(source: page.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            scripts.addUserScript(WKUserScript(source: RoomWebView.noPageZoom, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+            #if targetEnvironment(simulator)
+            scripts.addUserScript(WKUserScript(source: RoomWeb.simulatorTextureFix, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            #endif
+            web.load(URLRequest(url: page.url))
+        }
+
+        /// The page reports its progress, then "shown" once the live room is drawn, or "failed"
+        /// when it shows an error instead.
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.frameInfo.isMainFrame else { return }
+            if let value = (message.body as? [String: Any])?["progress"] as? Double {
+                tell { $0.onProgress(Self.pageShare + value * (1 - Self.pageShare)) }
+            }
+            guard let state = message.body as? String else { return }
+            tell { $0.onShown(state == "shown") }
+            guard state == "shown", let viewID = loaded?.url.lastPathComponent else { return }
+            // Shadows and icons settle first. Later pictures could show an open
+            // dialog or one room, which is not how the view opens next time.
+            picture?.cancel()
+            picture = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let self, self.web.window != nil, self.web.url?.lastPathComponent == viewID,
+                      let image = try? await self.web.takeSnapshot(configuration: nil), !Task.isCancelled else { return }
+                RoomSnapshot.save(image, for: viewID)
+            }
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -230,14 +428,14 @@ private struct RoomWebView: UIViewRepresentable {
         }
 
         private func isHomeAssistant(_ url: URL) -> Bool {
-            url.host() == parent.page.origin.host() && url.port == parent.page.origin.port
+            url.host() == loaded?.origin.host() && url.port == loaded?.origin.port
         }
 
         /// Home Assistant pages (entity settings, device info, related, …)
         /// open in the Home Assistant Companion app at the same path; without
         /// it, or for any other site, in Safari.
         private func openOutside(_ url: URL) {
-            guard !parent.locked else { return }
+            guard let parent, !parent.locked else { return }
             guard isHomeAssistant(url), let companion = Self.companionURL(for: url) else {
                 UIApplication.shared.open(url)
                 return
@@ -258,25 +456,33 @@ private struct RoomWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            parent.onReady()
+            // Not the empty page that warmed WebKit up.
+            guard let url = webView.url, isHomeAssistant(url) else { return }
+            tell { $0.onReady() }
+            // An older integration never reports the room: do not wait for it.
+            webView.evaluateJavaScript("document.body.dataset.roomSignal") { value, _ in
+                if value as? String == nil { self.tell { $0.onShown(true) } }
+            }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             guard (error as NSError).code != NSURLErrorCancelled else { return }
-            parent.onFailure(error.localizedDescription)
+            tell { $0.onFailure(error.localizedDescription) }
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             guard (error as NSError).code != NSURLErrorCancelled else { return }
-            parent.onFailure("Could not reach Home Assistant at \(parent.page.origin.absoluteString). \(error.localizedDescription)")
+            let address = loaded?.origin.absoluteString ?? "its address"
+            tell { $0.onFailure("Could not reach Home Assistant at \(address). \(error.localizedDescription)") }
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
             if response.isForMainFrame, let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
-                parent.onFailure(http.statusCode == 404
+                let message = (http.statusCode == 404
                     ? "This Home Assistant has no 3D Rooms view page. Update the 3D Rooms integration."
                     : "Home Assistant answered \(http.statusCode). Is 3D Rooms set up?")
+                tell { $0.onFailure(message) }
                 decisionHandler(.cancel)
                 return
             }
@@ -287,5 +493,15 @@ private struct RoomWebView: UIViewRepresentable {
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             webView.reload()
         }
+    }
+}
+
+/// The web view keeps its message handlers alive, and the coordinator keeps the
+/// web view: without this step in between, neither would ever be freed.
+private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(controller, didReceive: message)
     }
 }

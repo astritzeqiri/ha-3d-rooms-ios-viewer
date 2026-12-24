@@ -8,6 +8,8 @@ struct ThreeDRoomsApp: App {
     @State private var appLock = AppLock.shared
     @Environment(\.scenePhase) private var phase
 
+    init() { RoomWeb.warmUp() }
+
     var body: some Scene {
         WindowGroup {
             RootView()

@@ -121,6 +121,7 @@ final class AppModel {
         listState = .idle
         showPicker = false
         UIApplication.shared.shortcutItems = []
+        RoomSnapshot.removeAll()
         let store = WKWebsiteDataStore.default()
         store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
     }
