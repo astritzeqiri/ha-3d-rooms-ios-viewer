@@ -71,6 +71,10 @@ struct RoomScreen: View {
         .persistentSystemOverlays(.hidden)
         .task(id: [view.id, String(attempt), model.connectionURL?.absoluteString, model.roomDetail.rawValue]) { await load() }
         .task { await hintOnce() }
+        // Unreadable while the phone was locked, or not looked for yet.
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            if snapshot == nil, !roomShown, page != nil { snapshot = RoomSnapshot.load(view.id) }
+        }
     }
 
     private func load() async {
@@ -178,11 +182,18 @@ private struct LastRoomPicture: View {
 
 /// Pictures of the rooms, one per view and screen size. They stay on this
 /// device, encrypted while it is locked, outside backups, and go at sign-out.
+/// Not in Caches: iOS empties that when it needs space.
 @MainActor
 enum RoomSnapshot {
-    private static var folder: URL {
-        URL.cachesDirectory.appending(path: "RoomPictures", directoryHint: .isDirectory)
-    }
+    private static let folder: URL = {
+        let folder = URL.applicationSupportDirectory.appending(path: "RoomPictures", directoryHint: .isDirectory)
+        let files = FileManager.default
+        try? files.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
+        // Builds 11 to 14 kept them in Caches.
+        let old = URL.cachesDirectory.appending(path: "RoomPictures", directoryHint: .isDirectory)
+        if !files.fileExists(atPath: folder.path) { try? files.moveItem(at: old, to: folder) }
+        return folder
+    }()
 
     private static func file(_ viewID: String, _ size: CGSize) -> URL? {
         guard viewID.wholeMatch(of: /[a-z0-9][a-z0-9_-]{0,79}/) != nil else { return nil }
@@ -201,7 +212,11 @@ enum RoomSnapshot {
             image.isBlank ? nil : image.jpegData(compressionQuality: 0.92)
         }.value
         guard let data else { return }
+        var folder = folder
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
         try? data.write(to: file, options: [.atomic, .completeFileProtection])
     }
 
@@ -313,6 +328,7 @@ private struct RoomWebView: UIViewRepresentable {
         } else if web.superview == nil {
             web.frame = container.bounds
             container.addSubview(web)
+            context.coordinator.catchUpPicture()
         }
         context.coordinator.attach(self)
         if context.coordinator.loaded != page { context.coordinator.open(page) }
@@ -344,6 +360,8 @@ private struct RoomWebView: UIViewRepresentable {
         private var pictureDue: ContinuousClock.Instant?
         /// WebKit is taking one. That is never cut short: the next one follows.
         private var takingPicture = false
+        /// Asked for behind the Face ID prompt: taken once the room is in front.
+        private var pictureMissed = false
         /// The page has the screen: the live room, or its error.
         private var settled = false
         /// iOS dropped the page while the app was in the background.
@@ -366,6 +384,7 @@ private struct RoomWebView: UIViewRepresentable {
             center.addObserver(self, selector: #selector(returning), name: UIApplication.willEnterForegroundNotification, object: nil)
             // The news can also arrive between these two: then the second acts on it.
             center.addObserver(self, selector: #selector(returning), name: UIApplication.didBecomeActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(leaving), name: UIApplication.didEnterBackgroundNotification, object: nil)
             // New-tab requests (the dialog's settings gear and ⋮ menu) need a UI
             // delegate; without one WebKit silently drops them.
             web.uiDelegate = self
@@ -463,6 +482,7 @@ private struct RoomWebView: UIViewRepresentable {
         private func forgetPicture() {
             picture?.cancel()
             pictureDue = nil
+            pictureMissed = false
             // A page that is gone may never answer.
             takingPicture = false
         }
@@ -478,8 +498,12 @@ private struct RoomWebView: UIViewRepresentable {
 
         private func takePicture() async {
             pictureDue = nil
-            guard let page = loaded, settled, web.window != nil, web.url?.lastPathComponent == page.url.lastPathComponent,
-                  UIApplication.shared.applicationState == .active else { return }
+            guard let page = loaded, settled, web.url?.lastPathComponent == page.url.lastPathComponent else { return }
+            // Face ID keeps the app inactive, also while its tick is on screen.
+            guard web.window != nil, UIApplication.shared.applicationState == .active else {
+                pictureMissed = true
+                return
+            }
             takingPicture = true
             let image = await pageImage()
             takingPicture = false
@@ -495,7 +519,20 @@ private struct RoomWebView: UIViewRepresentable {
             }
         }
 
+        /// The room is in front again: take the picture that had to wait.
+        fileprivate func catchUpPicture() {
+            guard pictureMissed, web.window != nil, UIApplication.shared.applicationState == .active else { return }
+            pictureMissed = false
+            keepPicture(after: .milliseconds(300))
+        }
+
+        /// By the time the app returns, something may be open over the room:
+        /// the page then asks for its next picture itself.
+        @objc private func leaving() { pictureMissed = false }
+
         @objc private func returning() {
+            // The app counts as active only after this notification.
+            Task { @MainActor [weak self] in self?.catchUpPicture() }
             guard restartsInFront else { return }
             restartsInFront = false
             restart()
