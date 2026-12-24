@@ -1,17 +1,23 @@
 import LocalAuthentication
 import Observation
+import UIKit
 
 @MainActor
 @Observable
 final class AppLock {
     static let shared = AppLock()
     private static let preference = "requireFaceID"
+    /// Coming back within this time does not ask for Face ID again.
+    private static let gracePeriod = Duration.seconds(5)
     private(set) var enabled = UserDefaults.standard.bool(forKey: preference)
     private(set) var locked = UserDefaults.standard.bool(forKey: preference)
     private(set) var authenticating = false
     private(set) var message: String?
     private var automaticUnlockPending = true
     @ObservationIgnored private var currentContext: LAContext?
+    @ObservationIgnored private var lockDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var lockTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
     var supportsFaceID: Bool {
         let context = LAContext()
@@ -23,9 +29,47 @@ final class AppLock {
         currentContext?.invalidate()
         currentContext = nil
         authenticating = false
-        locked = enabled
         automaticUnlockPending = true
         message = nil
+        if enabled && !locked { scheduleLock() }
+    }
+
+    /// The deadline is checked here too, in case iOS suspended the app before
+    /// the timer could lock it.
+    func willEnterForeground() {
+        if let lockDeadline, ContinuousClock.now >= lockDeadline { locked = enabled }
+        cancelScheduledLock()
+    }
+
+    /// Locks while still in the background, so an open sheet is gone before
+    /// the app is on screen again.
+    private func scheduleLock() {
+        cancelScheduledLock()
+        let deadline = ContinuousClock.now + Self.gracePeriod
+        lockDeadline = deadline
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Lock 3D Rooms") { [weak self] in
+            MainActor.assumeIsolated { self?.lockNow() }
+        }
+        lockTask = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            self?.lockNow()
+        }
+    }
+
+    private func lockNow() {
+        locked = enabled
+        cancelScheduledLock()
+    }
+
+    private func cancelScheduledLock() {
+        lockTask?.cancel()
+        lockTask = nil
+        lockDeadline = nil
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
     }
 
     func becameActive() async {

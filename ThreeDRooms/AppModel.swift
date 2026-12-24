@@ -187,6 +187,10 @@ final class SceneDelegate: NSObject, UIWindowSceneDelegate {
         AppLock.shared.enteredBackground()
     }
 
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        AppLock.shared.willEnterForeground()
+    }
+
     func sceneDidBecomeActive(_ scene: UIScene) {
         privacyWindow?.isHidden = true
         privacyWindow = nil

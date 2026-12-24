@@ -141,7 +141,7 @@ struct SettingsView: View {
                 }
             } footer: {
                 Text(appLock.supportsFaceID || appLock.enabled
-                     ? "Unlock when opening or returning to 3D Rooms. Your device passcode is available as a fallback."
+                     ? "Unlock when opening 3D Rooms, or when returning after more than 5 seconds. Your device passcode is available as a fallback."
                      : "This setting requires a device with Face ID.")
             }
             Section("Switching views") {

@@ -2,7 +2,7 @@
 
 An iPhone and iPad viewer for the [3D Rooms Home Assistant integration](https://github.com/astritzeqiri/ha-3d-rooms). Choose a saved room, floor or house view and the app opens it full screen on each launch. On iOS 18 or later, you can also open the app from a Home Screen widget, the circular widget below the Lock Screen clock, a bottom Lock Screen control, or Control Center.
 
-To protect your rooms on a shared device, open the view picker, tap the settings gear and turn on **Require Face ID**. Once enabled, the app locks whenever you leave it. You can use your device passcode as a fallback or turn the setting off in the same place.
+To protect your rooms on a shared device, open the view picker, tap the settings gear and turn on **Require Face ID**. Once enabled, the app asks for Face ID when you open it, or when you return after more than 5 seconds away. You can use your device passcode as a fallback or turn the setting off in the same place.
 
 In **Settings → Room detail**, choose how much model detail the room loads: **As set in the view** (the view's Room detail in Home Assistant; lighter on phones unless changed), **Full detail**, or **Lighter (less data)**. Rooms stay on the device after the first download, so full detail costs data only once. Full detail needs 3D Rooms 0.48.1 or later in Home Assistant; older versions ignore the setting.
 
