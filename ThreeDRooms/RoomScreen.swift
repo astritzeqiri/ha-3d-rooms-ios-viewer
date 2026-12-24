@@ -25,7 +25,7 @@ struct RoomScreen: View {
                 RoomWebView(page: page, locked: appLock.locked, onReady: { pageReady = true },
                             onProgress: { value in advance(to: value) },
                             onShown: { succeeded in showRoom(succeeded) },
-                            onRestart: { picture in standIn(picture ?? RoomSnapshot.load(view.id)) }) { message in
+                            onRestart: { wholePage in standIn(wholePage: wholePage) }) { message in
                     failure = message
                 }
                 .ignoresSafeArea()
@@ -107,14 +107,14 @@ struct RoomScreen: View {
         if !succeeded { snapshot = nil }
     }
 
-    /// iOS dropped the page while the app was away, and it starts over: show
-    /// the room as it was until it is back.
-    private func standIn(_ picture: UIImage?) {
+    /// The room loads again (iOS dropped the page or its graphics while the
+    /// app was away, or the room changed): show its picture until it is back.
+    private func standIn(wholePage: Bool) {
         failure = nil
-        pageReady = false
+        if wholePage { pageReady = false }
         roomShown = false
         progress = 0
-        snapshot = picture
+        snapshot = RoomSnapshot.load(view.id)
     }
 
     /// The first few launches remind the user how to switch views.
@@ -193,10 +193,14 @@ enum RoomSnapshot {
         file(viewID, UIScreen.main.bounds.size).flatMap { try? Data(contentsOf: $0) }.flatMap(UIImage.init(data:))
     }
 
-    static func save(_ image: UIImage, for viewID: String) {
+    static func save(_ image: UIImage, for viewID: String) async {
         // Only a full-screen picture fits where it will be shown.
-        guard image.size == UIScreen.main.bounds.size, !image.isBlank, let file = file(viewID, image.size),
-              let data = image.jpegData(compressionQuality: 0.8) else { return }
+        guard image.size == UIScreen.main.bounds.size, let file = file(viewID, image.size) else { return }
+        // At the screen's full resolution, off the main thread: the room may be moving.
+        let data = await Task.detached(priority: .utility) {
+            image.isBlank ? nil : image.jpegData(compressionQuality: 0.92)
+        }.value
+        guard let data else { return }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try? data.write(to: file, options: [.atomic, .completeFileProtection])
     }
@@ -206,7 +210,7 @@ enum RoomSnapshot {
 
 private extension UIImage {
     /// One flat colour: WebKit had nothing drawn to take a picture of.
-    var isBlank: Bool {
+    nonisolated var isBlank: Bool {
         let side = 24
         guard let cgImage, let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
                                                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
@@ -291,7 +295,8 @@ private struct RoomWebView: UIViewRepresentable {
     let onReady: () -> Void
     let onProgress: (Double) -> Void
     let onShown: (Bool) -> Void
-    let onRestart: (UIImage?) -> Void
+    /// The room loads again; true when the whole page does.
+    let onRestart: (Bool) -> Void
     let onFailure: (String) -> Void
 
     func makeCoordinator() -> Coordinator { RoomWeb.takeCoordinator() }
@@ -335,11 +340,12 @@ private struct RoomWebView: UIViewRepresentable {
         /// What happened before the screen existed, for it to catch up on.
         private var missed: [(RoomWebView) -> Void] = []
         private var picture: Task<Void, Never>?
-        /// The live room is on screen.
-        private var shown = false
-        /// The room as the user left it, kept in memory only (a dialog or one
-        /// room may be open), for when iOS drops the page meanwhile.
-        private var leftAt: Data?
+        /// When the waiting picture is taken; nil while none waits.
+        private var pictureDue: ContinuousClock.Instant?
+        /// WebKit is taking one. That is never cut short: the next one follows.
+        private var takingPicture = false
+        /// The page has the screen: the live room, or its error.
+        private var settled = false
         /// iOS dropped the page while the app was in the background.
         private var restartsInFront = false
         private var pageLoading: NSKeyValueObservation?
@@ -357,7 +363,6 @@ private struct RoomWebView: UIViewRepresentable {
             configuration.userContentController.add(WeakMessageHandler(self), name: "room")
             web.navigationDelegate = self
             let center = NotificationCenter.default
-            center.addObserver(self, selector: #selector(leaving), name: UIApplication.willResignActiveNotification, object: nil)
             center.addObserver(self, selector: #selector(returning), name: UIApplication.willEnterForegroundNotification, object: nil)
             // The news can also arrive between these two: then the second acts on it.
             center.addObserver(self, selector: #selector(returning), name: UIApplication.didBecomeActiveNotification, object: nil)
@@ -408,10 +413,9 @@ private struct RoomWebView: UIViewRepresentable {
         func open(_ page: PageLoad) {
             loaded = page
             missed = []
-            shown = false
-            leftAt = nil
+            settled = false
             restartsInFront = false
-            picture?.cancel()
+            forgetPicture()
             let scripts = web.configuration.userContentController
             scripts.removeAllUserScripts()
             scripts.addUserScript(WKUserScript(source: page.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -429,37 +433,66 @@ private struct RoomWebView: UIViewRepresentable {
             if let value = (message.body as? [String: Any])?["progress"] as? Double {
                 tell { $0.onProgress(Self.pageShare + value * (1 - Self.pageShare)) }
             }
+            let news = message.body as? [String: Any]
+            // Loading again after it was shown. The first load is not news.
+            if news?["loading"] as? Bool == true, settled {
+                settled = false
+                forgetPicture()
+                tell { $0.onRestart(false) }
+            }
             // Shadows arrive after the room: the picture should have them.
-            if (message.body as? [String: Any])?["complete"] as? Bool == true { keepPicture() }
+            if news?["complete"] as? Bool == true { keepPicture(after: .milliseconds(400)) }
+            // A light, a shade or the time of day changed, and all is still
+            // again. The page knows what is open, so take it now.
+            if news?["picture"] as? Bool == true { keepPicture(after: .zero) }
             guard let state = message.body as? String else { return }
-            shown = state == "shown"
+            settled = true
             tell { $0.onShown(state == "shown") }
-            if shown { keepPicture() }
+            // At once: a short visit should leave a picture too.
+            if state == "shown" { keepPicture(after: .milliseconds(300)) }
         }
 
-        /// Saves how the room opened, for the next launch.
-        private func keepPicture() {
-            guard let viewID = loaded?.url.lastPathComponent else { return }
-            // Shadows and icons settle first. Later pictures could show an open
-            // dialog or one room, which is not how the view opens next time.
+        /// Saves how the room looks when it opens, for the next time. Of several
+        /// requests the earliest counts; its picture shows the latest state anyway.
+        private func keepPicture(after delay: Duration) {
+            let due = min(.now + delay, pictureDue ?? .now + delay)
+            pictureDue = due
+            if !takingPicture { waitForPicture(until: due) }
+        }
+
+        private func forgetPicture() {
+            picture?.cancel()
+            pictureDue = nil
+            // A page that is gone may never answer.
+            takingPicture = false
+        }
+
+        private func waitForPicture(until due: ContinuousClock.Instant) {
             picture?.cancel()
             picture = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(2))
-                guard !Task.isCancelled, let self, self.web.window != nil, self.web.url?.lastPathComponent == viewID,
-                      UIApplication.shared.applicationState == .active,
-                      let image = try? await self.web.takeSnapshot(configuration: nil), !Task.isCancelled else { return }
-                RoomSnapshot.save(image, for: viewID)
+                try? await Task.sleep(until: due, clock: .continuous)
+                guard !Task.isCancelled, let self else { return }
+                await self.takePicture()
             }
         }
 
-        /// About to leave: remember what is on screen. Once the app is in the
-        /// background WebKit no longer draws, and a picture would be black.
-        @objc private func leaving() {
-            guard shown, web.window != nil else { return }
-            let image = UIGraphicsImageRenderer(bounds: web.bounds).image { _ in
-                web.drawHierarchy(in: web.bounds, afterScreenUpdates: false)
+        private func takePicture() async {
+            pictureDue = nil
+            guard let page = loaded, settled, web.window != nil, web.url?.lastPathComponent == page.url.lastPathComponent,
+                  UIApplication.shared.applicationState == .active else { return }
+            takingPicture = true
+            let image = await pageImage()
+            takingPicture = false
+            if let image, loaded == page, settled { await RoomSnapshot.save(image, for: page.url.lastPathComponent) }
+            if let pictureDue { waitForPicture(until: pictureDue) }
+        }
+
+        /// Nil when the page went away meanwhile: WebKit may then report
+        /// neither a picture nor an error, which its `async` form cannot express.
+        private func pageImage() async -> UIImage? {
+            await withCheckedContinuation { done in
+                web.takeSnapshot(with: nil) { image, _ in done.resume(returning: image) }
             }
-            leftAt = image.isBlank ? nil : image.jpegData(compressionQuality: 0.8)
         }
 
         @objc private func returning() {
@@ -469,12 +502,9 @@ private struct RoomWebView: UIViewRepresentable {
         }
 
         private func restart() {
-            shown = false
-            picture?.cancel()
-            // Only a picture of this size fits the screen it stands in for.
-            let image = leftAt.flatMap { UIImage(data: $0, scale: UIScreen.main.scale) }
-                .flatMap { $0.size == UIScreen.main.bounds.size ? $0 : nil }
-            tell { $0.onRestart(image) }
+            settled = false
+            forgetPicture()
+            tell { $0.onRestart(true) }
             web.reload()
         }
 
